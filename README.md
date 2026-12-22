@@ -97,7 +97,7 @@ MIT
 
 ## Contact
 
-Felix John — independent developer
+Felix Fortuna (Felix John) — independent developer
 
 - [founder@felixjohn.top](mailto:founder@felixjohn.top)
 - [felixjohn.top](https://felixjohn.top)

@@ -1,6 +1,6 @@
 # 648 levels, zero trust: verifying long-horizon agent output
 
-*By Felix John, independent developer · [founder@felixjohn.top](mailto:founder@felixjohn.top)*
+*By Felix Fortuna (Felix John), independent developer · [founder@felixjohn.top](mailto:founder@felixjohn.top)*
 
 One of my verification stages reported success on an artifact that failed to load. The check was counting things. It wasn't checking whether they were in the right positions, whether the syntax was valid, or whether the filenames were correct.
 
