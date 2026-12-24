@@ -11,6 +11,12 @@ The generator constructs a random beam route, then exhaustively checks every pos
 
 Part of an offline game suite with 8 titles and 648 puzzle levels machine-verified for solvability. Background: [DEVLOG.md](DEVLOG.md). Numbers: [BENCHMARK.md](BENCHMARK.md).
 
+Full documentation lives in [docs/](docs/index.md): a
+[guide](docs/guide.md), [API reference](docs/api.md),
+[algorithm notes](docs/algorithms.md), the
+[pack format specification](docs/pack-format.md), and an
+[example gallery](examples/gallery.md).
+
 ## Install
 
 Requires Python 3.10+. No third-party dependencies.
@@ -206,13 +212,54 @@ Constructing a valid route establishes solvability. Exhaustive enumeration estab
 
 The distinction matters: finding one working configuration does not rule out a second solution.
 
+## Fast solver
+
+`fast_solve(level)` and `fast_analyze_level(level)` return exactly the
+same dictionaries as `solve` / `analyze_level`, computed by beam-guided
+cube enumeration: the beam only branches when it first reaches an
+undecided mirror, so one partial assignment accounts for a whole cube of
+equivalent complete assignments (counted with weight). On generated
+levels this measured 2.7x faster at 4 mirrors up to about 1800x at
+14 mirrors; equivalence is asserted field-by-field against the
+exhaustive solver over hundreds of seeded levels in the test suite.
+Worst-case cost remains exponential in principle; see
+[BENCHMARK.md](BENCHMARK.md) for methodology and full numbers.
+`states_checked` counts assignments accounted for, not assignments
+individually traced.
+
+## ASCII format and validation
+
+Levels round-trip through a human-editable ASCII format
+(`level_to_ascii` / `level_from_ascii` / `parse_ascii`), with a header
+preserving mirror order. `validate_ascii(text)` collects every problem
+(code, line, column, cell) instead of failing on the first one, and
+`level_to_json` / `level_from_json` / `ascii_to_json` /
+`json_to_ascii` convert between formats, rejecting duplicate JSON keys
+and non-finite numbers. ASCII packs separate levels with `===` lines.
+The CLI exposes this as `convert` and `validate`:
+
+```bash
+python3 -m puzzle_verifier convert examples/level-001.json --to ascii
+python3 -m puzzle_verifier validate level.txt --solve
+```
+
+## Input hardening
+
+Untrusted input is bounded everywhere: boards at most 128 per dimension
+and 16,384 cells, packs at most 1,000 levels / 32 MiB, a single level
+file at most 1 MiB, and `verify_pack` refuses work beyond an aggregate
+assignment/step budget before analyzing anything. Malformed input raises
+`ValueError`/`TypeError` with a specific message; in-bounds inputs
+behave exactly as before. Property and fuzz tests cover malformed
+dicts, packs, and raw bytes.
+
 ## Tests
 
 ```bash
 python3 -m unittest discover
 ```
 
-**76 tests passing** on Python 3.12.3, Linux x86_64, measured 2026-12-24. CI runs the same suite on every push and pull request.
+**320 tests passing** on Python 3.12.3, Linux x86_64, measured 2026-12-24. CI runs the same suite on every push and pull request.
 
 ## Design notes and limits
 

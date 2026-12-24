@@ -172,3 +172,132 @@ Band columns report the number of levels in each band. Total near misses is the 
 These results describe the sampled generator configurations and seed, not the full distribution of possible levels. Board size and mirror count increased together, so the benchmark does not isolate their individual effects on near-miss frequency.
 
 The difficulty score is a structural heuristic. These measurements do not establish a relationship between difficulty bands and human solving time, error rates, or perceived difficulty.
+
+## Fast cube enumeration
+
+`fast_solve` and `fast_analyze_level` are exact alternatives to the exhaustive `solve` and `analyze_level` implementations in `core.py`. They avoid tracing the beam separately for every mirror-orientation assignment by grouping assignments that produce the same beam path into **cubes**.
+
+On the generated levels measured here, the fast implementation was **2.7× to 1,815.2× faster for solving** and **3.6× to 1,904.7× faster for analysis**. The improvement depends on how many mirrors the beam actually encounters, not just how many mirrors the board contains.
+
+### Methodology
+
+- **Corpora:** Seeded, generated uniquely solvable levels; dense random layouts; and an all-solve layout with every mirror outside the beam's path.
+- **Seeds:** `1`, `42`, `2024`, `8675309`.
+- **Correctness:** Whole-dictionary equivalence between the exhaustive and fast implementations was asserted for every benchmark level before timing.
+- **Warmup:** Both implementations were warmed up before measurement.
+- **Calibration:** Timing blocks were calibrated to run for at least 0.15 seconds.
+- **Aggregation:** Median of 5 timed blocks, with garbage collection disabled during each block.
+- **Solve configuration:** `limit=1`, matching the call used by `generate_level` when checking uniqueness.
+- **Analysis configuration:** Full `analyze_level` versus `fast_analyze_level`, including exact near-miss counts and difficulty calculations.
+
+#### Environment
+
+| Property | Value |
+|---|---|
+| Python | `3.12.3` |
+| Platform | `Linux-7.0.0-58-generic-x86_64-with-glibc2.39` |
+| Architecture | `x86_64` |
+
+All timings below are in **milliseconds per level**. Speedups are relative to the exhaustive implementation (`core / fast`), as recorded in `bench-raw.json`. Displayed timings are rounded, so dividing the displayed values may not reproduce the recorded speedup exactly.
+
+### Generated levels
+
+These levels were generated with a unique solution. `m` is the number of mirrors and `w` is the number of walls.
+
+| Board | m | w | Levels | Solve core (ms) | Solve fast (ms) | Solve speedup | Analyze core (ms) | Analyze fast (ms) | Analyze speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 6×6 | 4 | 3 | 128 | 0.0512 | 0.0189 | 2.7× | 0.0646 | 0.0179 | 3.6× |
+| 7×7 | 6 | 4 | 96 | 0.223 | 0.0235 | 9.5× | 0.2603 | 0.0232 | 11.2× |
+| 8×8 | 8 | 5 | 64 | 0.9234 | 0.0277 | 33.3× | 1.0596 | 0.0281 | 37.7× |
+| 9×9 | 10 | 6 | 40 | 4.0683 | 0.0376 | 108.1× | 4.8338 | 0.038 | 127.2× |
+| 10×10 | 12 | 7 | 24 | 19.0069 | 0.045 | 422.6× | 20.8095 | 0.0446 | 467.0× |
+| 11×11 | 14 | 8 | 12 | 85.5086 | 0.0471 | 1,815.2× | 96.9045 | 0.0509 | 1,904.7× |
+
+The exhaustive implementation becomes substantially more expensive as the mirror count increases. On these generated corpora, fast solving and analysis remain comparatively inexpensive because most branches terminate without fixing every mirror orientation.
+
+These are solver and analysis timings, not end-to-end level-generation timings.
+
+### Dense random and all-solve levels
+
+The following configurations use 18 mirrors, the maximum supported by `Level`. Each level has 262,144 possible orientation assignments.
+
+| Layout | Levels | Solve core (ms) | Solve fast (ms) | Solve speedup | Analyze core (ms) | Analyze fast (ms) | Analyze speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Dense random 5×5 | 16 | 407.0703 | 0.0839 | 4,851.2× | 492.6217 | 0.0914 | 5,391.3× |
+| Dense random 6×6 | 16 | 469.3961 | 0.0391 | 12,000.5× | 561.1449 | 0.0409 | 13,721.9× |
+| All-solve, 18 off-ray mirrors | 1 | 822.0646 | 0.0171 | 48,203.7× | 870.2906 | 0.013 | 66,811.7× |
+
+The all-solve layout is a deliberately favorable case for cube enumeration: the beam reaches the target without encountering any mirror. Every orientation assignment solves the puzzle, but only a single cube is needed to represent the entire solution space.
+
+Its speedup illustrates the benefit of eliminating redundant traces, not the expected performance of an arbitrary 18-mirror puzzle.
+
+### Cube counts versus exhaustive assignments
+
+The exhaustive solver traces all `2**n` complete assignments for a level with `n` mirrors. The fast solver branches only when the beam enters a mirror whose orientation has not yet been fixed.
+
+Each terminal branch produces a cube. If `k` mirrors remain unfixed, that cube represents `2**k` complete assignments with identical termination reason, bend count and path length.
+
+| Layout | Mirrors | Assignments per level | Mean cubes per level | Maximum cubes |
+|---|---:|---:|---:|---:|
+| Generated 6×6 | 4 | 16 | 5 | 5 |
+| Generated 7×7 | 6 | 64 | 7.25 | 11 |
+| Generated 8×8 | 8 | 256 | 9.31 | 15 |
+| Generated 9×9 | 10 | 1,024 | 12.5 | 21 |
+| Generated 10×10 | 12 | 4,096 | 15.54 | 28 |
+| Generated 11×11 | 14 | 16,384 | 17.5 | 31 |
+| Dense random 5×5 | 18 | 262,144 | 58.75 | 318 |
+| Dense random 6×6 | 18 | 262,144 | 16.12 | 37 |
+| All-solve, off-ray | 18 | 262,144 | 1 | 1 |
+
+For example, the generated 11×11 corpus required an average of just 17.5 cubes to represent 16,384 assignments per level. The dense random 5×5 corpus required more cubes on average than the dense random 6×6 corpus, despite having the same mirror count.
+
+The cubes partition the complete assignment space. Weighting each cube by the number of assignments it represents preserves exact solution and near-miss counts. The returned `states_checked` remains `2**n` for compatibility with the exhaustive implementation; it is not a count of physically enumerated cubes.
+
+The speedup is not simply the ratio of assignments to cubes. The fast implementation also caches straight-line rays between beam events, avoids per-cell visited sets, and incurs its own indexing, branching and result-reconstruction costs.
+
+### Effect of the solution limit
+
+`limit=1` restricts how many solutions are **retained**, not how many are counted. Both implementations still compute the exact total solution count. Neither stops after finding the first solution.
+
+Retaining more solutions adds output-construction work, particularly when a small number of cubes represents many successful assignments.
+
+In a **separate measurement** (not in `bench-raw.json`; fast = median of 5 runs, core = single run, same machine/session), the all-solve layout with 18 off-ray mirrors produced the following timings using the default `limit=1000`:
+
+| Configuration | Core (ms) | Fast (ms) |
+|---|---:|---:|
+| All-solve, 18 mirrors, `limit=1000` | 841 | 0.996 |
+
+The fast implementation must materialize the requested solution tuples in the same product order as `core.solve`, even when the entire solution space fits in a single cube.
+
+This separate measurement is not included in the `limit=1` tables above.
+
+### Limitations and worst-case behavior
+
+**Small mirror counts.** Building the sparse event index, initializing the ray cache and reconstructing results introduce fixed overhead. The smallest generated configuration measured here showed a 2.7× solve speedup and a 3.6× analysis speedup. These results do not establish a speedup for smaller or trivial layouts, where exhaustive enumeration may already be inexpensive.
+
+**Layout dependence.** Mirror count alone does not determine performance. Beam accessibility, walls, target placement and reflection paths determine how many branches are explored. The dense random results demonstrate that layouts with identical assignment counts can have substantially different cube counts and runtimes.
+
+**Worst-case complexity remains exponential.** If the beam encounters nearly every mirror under nearly every assignment, the number of cubes can approach `2**n`. In that regime, the advantage from grouping assignments largely disappears. Ray caching may still help, but there is no guaranteed speedup over exhaustive enumeration. Materializing the cube list can also require exponential space.
+
+The measured corpora are not worst-case bounds. In particular, the all-solve layout is a best-case example for assignment compression, and the observed maximum cube counts are sample maxima, not theoretical limits.
+
+### Reproduction
+
+The raw measurements, configuration sizes, seeds, cube counts and environment metadata are recorded in `bench-raw.json`.
+
+To reproduce the comparison, use the recorded seeds and corpus configurations, construct the levels outside the timed blocks, and compare the corresponding implementation pairs:
+
+```python
+assert solve(level, limit=1) == fast_solve(level, limit=1)
+assert analyze_level(level) == fast_analyze_level(level)
+```
+
+Warm up each implementation, calibrate the timing blocks to at least 0.15 seconds, disable garbage collection during measurement, and report the median of 5 blocks normalized to milliseconds per level.
+
+The independent equivalence suite can be run from the repository root with:
+
+```sh
+python -m unittest discover -s tests -p "test_fast.py"
+```
+
+Use the same Python version and platform when comparing absolute timings. Hardware, interpreter builds and system load can affect the results. The benchmark measures performance on the specified corpora; it does not establish a universal speedup guarantee.

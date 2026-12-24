@@ -10,7 +10,7 @@ Requires Python 3.10+. There are no third-party dependencies.
 ```bash
 git clone https://github.com/felixjohn-labs/puzzle-verifier
 cd puzzle-verifier
-python3 -m unittest discover   # 44 tests, should all pass
+python3 -m unittest discover   # 320 tests, should all pass
 ```
 
 Optionally `pip install -e .` to get the `puzzle-verifier` command.

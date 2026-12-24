@@ -4,6 +4,35 @@ All notable changes to puzzle-verifier are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-25
+
+### Added
+
+- `fast_solve` / `fast_analyze_level`: beam-guided cube enumeration
+  returning dictionaries identical to `solve` / `analyze_level`,
+  measured 2.7x-1800x faster on generated levels (4-14 mirrors) with
+  field-by-field equivalence tests over hundreds of seeded levels.
+- ASCII level format (`level_to_ascii`, `parse_ascii`,
+  `level_from_ascii`, `validate_ascii`) with mirror-order-preserving
+  headers and collect-all-errors editor validation; JSON conversion
+  (`level_to_json`, `level_from_json`, `ascii_to_json`,
+  `json_to_ascii`) rejecting duplicate keys and non-finite numbers;
+  ASCII packs (`levels_to_ascii`, `parse_ascii_pack`,
+  `levels_from_ascii`). New CLI commands `convert` and `validate`.
+- `docs/` documentation set: guide, API reference, algorithm notes,
+  pack format specification, verification notes, FAQ, plus
+  `examples/gallery.md` and `examples/level-001.txt`.
+- Property, fuzz, hardening, fast-solver equivalence, and format
+  round-trip tests: suite grows from 76 to 320 tests.
+
+### Changed
+
+- Input hardening with explicit resource limits: boards <=128 per
+  dimension / <=16,384 cells, packs <=1,000 levels / <=32 MiB,
+  manifest and claim bounds, `verify_pack` aggregate work budget,
+  symlink pack paths rejected, CLI level files capped at 1 MiB.
+  In-bounds inputs produce identical results to 0.3.0.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added
