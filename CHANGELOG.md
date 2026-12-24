@@ -4,6 +4,23 @@ All notable changes to puzzle-verifier are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-24
+
+### Added
+
+- Exhaustive difficulty analysis via `analyze_level(level)` and the `analyze <file>` CLI command, including solution-path statistics, near-miss counts, difficulty scores, and difficulty bands.
+- A structural difficulty heuristic combining mirror count and the logarithm of the near-miss count. Scores are assigned only to uniquely solvable levels and are not calibrated against human solving difficulty.
+- Single-mirror hints via `hint(level, current=None)` and the `hint <file> [--current ...]` CLI command. Hints reveal the first incorrect mirror in solution-path order and reject levels without a unique solution.
+- Deterministic level packs with JSONL and directory storage formats, timestamp-free manifests, and recorded generator parameters.
+- `generate_pack`, `write_pack`, `read_pack`, and `verify_pack` library functions.
+- `pack --out PATH` and `verify-pack <path> [--full]` CLI commands. Pack verification exhaustively re-derives proof and difficulty claims and detects tampered claims. Generation attempt counts and seed provenance remain uncertified historical metadata.
+- `examples/sample-pack.jsonl`, containing five medium-rated 7×7 levels generated with seed `20261224`, six mirrors, and four walls per level.
+- Difficulty distribution benchmarks for five board-size and mirror-count configurations.
+
+### Changed
+
+- Expanded the test suite from 44 to 76 passing tests.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

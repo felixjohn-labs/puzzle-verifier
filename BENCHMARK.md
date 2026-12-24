@@ -126,3 +126,49 @@ For comparison runs, retain the same seeds, configuration order, level counts, P
 - **Construction bias:** bend count equals mirror count by design.
 - **Timing precision:** displayed elapsed times are rounded. Throughput figures are reported from the original measurements.
 - **Scope:** uniqueness is established under the implemented puzzle rules. The benchmark does not measure player difficulty, enjoyment, or solving time.
+
+## Difficulty distribution (v0.3.0)
+
+**Date:** 2026-12-24  
+**Seed:** `20261224`  
+**Sample size:** 50 generated levels per configuration, 250 levels total
+
+This benchmark measures the distribution of structural difficulty scores and near-miss counts across five generator configurations.
+
+### Scoring method
+
+For uniquely solvable levels, `analyze_level(level)` computes:
+
+```text
+difficulty_score = 100 * (0.75 * mirrors + 0.25 * log2(1 + near_miss_count)) / 18
+```
+
+A near miss is a non-solving mirror assignment whose beam path length is greater than or equal to the solution path length.
+
+Difficulty bands are easy `[0, 25)`, medium `[25, 50)`, hard `[50, 75)`, and expert `[75, 100]`. Levels without exactly one solution receive a `null` difficulty score.
+
+### Results
+
+| Board | Mirrors | Easy | Medium | Hard | Expert | Score range | Total near misses |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 6×6 | 4 | 50 | 0 | 0 | 0 | 16.67–20.26 | 30 |
+| 7×7 | 6 | 0 | 50 | 0 | 0 | 25.00–29.98 | 50 |
+| 8×8 | 8 | 0 | 50 | 0 | 0 | 33.33–40.15 | 88 |
+| 9×9 | 10 | 0 | 50 | 0 | 0 | 41.67–47.22 | 93 |
+| 10×10 | 12 | 0 | 0 | 50 | 0 | 50.00–54.17 | 80 |
+
+Band columns report the number of levels in each band. Total near misses is the sum of `near_miss_count` across all 50 levels in the corresponding configuration.
+
+### Interpretation
+
+- **Mirror count was the main driver of difficulty bands.** At every tested configuration, all 50 levels fell into the same band.
+- **Near misses moved scores within bands.** Although scores varied within each configuration, the near-miss contribution did not move any sampled level into a different band.
+- **The medium band covered three configurations.** All sampled levels with six, eight, or ten mirrors were rated medium, despite their distinct score ranges.
+- **Near-miss totals did not increase monotonically with mirror count.** The 10-mirror configuration produced 93 near misses, compared with 80 for the 12-mirror configuration.
+- **No expert-rated levels were observed.** The expert band generally requires mirror counts near the 18-mirror cap. This benchmark tested configurations with at most 12 mirrors.
+
+### Limitations
+
+These results describe the sampled generator configurations and seed, not the full distribution of possible levels. Board size and mirror count increased together, so the benchmark does not isolate their individual effects on near-miss frequency.
+
+The difficulty score is a structural heuristic. These measurements do not establish a relationship between difficulty bands and human solving time, error rates, or perceived difficulty.

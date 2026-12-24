@@ -37,6 +37,10 @@ python3 -m puzzle_verifier render --solution examples/level-001.json
 
 # Benchmark generation throughput
 python3 -m puzzle_verifier benchmark --count 50
+
+# Difficulty analysis, hints, and level packs (see below)
+python3 -m puzzle_verifier analyze examples/level-003.json
+python3 -m puzzle_verifier verify-pack examples/sample-pack.jsonl
 ```
 
 Use `--help` with any subcommand for its arguments and options.
@@ -70,6 +74,100 @@ Benchmark results from the December 2026 run (800 levels, all re-verified unique
 ```
 
 See [BENCHMARK.md](BENCHMARK.md) for methodology, timings, and limitations.
+
+## Difficulty analysis
+
+Use `analyze` to exhaustively evaluate a level's mirror assignments and report its structural difficulty.
+
+```console
+$ python3 -m puzzle_verifier analyze examples/level-003.json
+{"solution_count": 1, "unique": true, "mirrors": 8, "states_checked": 256, "solution_path_length": 21, "bends": 8, "near_miss_count": 0, "decoy_ratio": 0.0, "difficulty_score": 33.33, "difficulty_band": "medium"}
+```
+
+The equivalent library function is `analyze_level(level)`.
+
+A **near miss** is a non-solving mirror assignment whose beam path is at least as long as the solution path. Near misses capture assignments that produce long beam paths without solving the puzzle.
+
+For uniquely solvable levels, the difficulty score is calculated as:
+
+```text
+difficulty_score = 100 * (0.75 * mirrors + 0.25 * log2(1 + near_miss_count)) / 18
+```
+
+The score maps to one of four difficulty bands:
+
+| Band | Score |
+|---|---:|
+| Easy | 0 ≤ score < 25 |
+| Medium | 25 ≤ score < 50 |
+| Hard | 50 ≤ score < 75 |
+| Expert | 75 ≤ score ≤ 100 |
+
+Levels without exactly one solution receive a `null` difficulty score.
+
+**Difficulty is a structural heuristic, not a human-calibrated rating.** Mirror count is the main contributor to the score, with near misses providing a logarithmic adjustment. See [BENCHMARK.md](BENCHMARK.md) for measured score distributions across generated levels.
+
+## Hints
+
+Use `hint` to reveal one correct mirror orientation without returning the entire solution.
+
+```console
+$ python3 -m puzzle_verifier hint --current '////' examples/level-001.json
+{"mirror_index": 2, "cell": [2, 0], "orientation": "\\", "wrong_count": 1, "all_correct": false}
+```
+
+The optional `--current` argument supplies the current mirror orientations as a string of `/` and `\` characters. Quote the string to preserve backslashes in your shell.
+
+The hint identifies the first incorrectly oriented mirror in solution-path order. In the example above, the mirror at `[2, 0]` should be oriented `\` (represented as `"\\"` in JSON).
+
+The equivalent library function is `hint(level, current=None)`.
+
+Hints require a uniquely solvable level. For an unsolvable level or a level with multiple solutions, the library raises `ValueError` and the CLI exits with status `2`.
+
+## Level packs
+
+Generate, store, and independently verify collections of levels using level packs.
+
+### Generate a pack
+
+```console
+$ python3 -m puzzle_verifier pack --out examples/sample-pack.jsonl --seed 20261224 --count 5 --width 7 --height 7 --mirrors 6 --walls 4
+{"out": "examples/sample-pack.jsonl", "count": 5, "seed": 20261224, "difficulty_bands": {"medium": 5}}
+```
+
+This reproduces the included [sample pack](examples/sample-pack.jsonl): five 7×7 levels, each with six mirrors and four walls, all rated medium.
+
+The `pack --out PATH` command supports two storage formats:
+
+| Format | Layout |
+|---|---|
+| JSONL | A single file with the manifest on the first line, followed by level records. |
+| Directory | A `manifest.json` file and individual `level-XXX.json` files. |
+
+The manifest records `format_version`, `seed`, `count`, the effective generator parameters, and `created_by`. Pack generation is deterministic, and manifests contain no timestamps.
+
+### Verify a pack
+
+```console
+$ python3 -m puzzle_verifier verify-pack examples/sample-pack.jsonl
+{"count": 5, "states_checked": 320, "all_unique": true, "ok": true, "failures": []}
+```
+
+```text
+python3 -m puzzle_verifier verify-pack <path> [--full]
+```
+
+Verification exhaustively re-derives every proof and difficulty claim from the stored levels and flags claims that do not match the computed results.
+
+**Verification scope:** Generation attempt counts and seed provenance are historical metadata. Verification does not certify that a level was generated with the recorded seed or in the recorded number of attempts.
+
+| Exit status | Meaning |
+|---:|---|
+| `0` | Verification passed |
+| `1` | Verification failed |
+| `2` | An error occurred |
+
+The corresponding library functions are `generate_pack`, `write_pack`, `read_pack`, and `verify_pack`.
 
 ## Library use
 
@@ -114,7 +212,7 @@ The distinction matters: finding one working configuration does not rule out a s
 python3 -m unittest discover
 ```
 
-**44 tests passing** on Python 3.12.3, Linux x86_64, measured 2026-12-24. CI runs the same suite on every push and pull request.
+**76 tests passing** on Python 3.12.3, Linux x86_64, measured 2026-12-24. CI runs the same suite on every push and pull request.
 
 ## Design notes and limits
 
