@@ -15,6 +15,15 @@ from puzzle_verifier.core import (
     verify_pack,
     write_pack,
 )
+from puzzle_verifier.formats import (
+    ascii_to_json,
+    json_to_ascii,
+    level_from_json,
+    parse_ascii_pack,
+    validate_ascii,
+)
+
+_MAX_LEVEL_FILE_BYTES = 1024 * 1024
 
 
 def _add_generation_arguments(parser, default_count):
@@ -97,12 +106,63 @@ def _build_parser():
         help="Include individual puzzle verification results.",
     )
 
+    convert_parser = subparsers.add_parser(
+        "convert", help="Convert a level between JSON and ASCII formats."
+    )
+    convert_parser.add_argument("file", help="Path to a level file, or - for stdin.")
+    convert_parser.add_argument(
+        "--to", required=True, choices=["ascii", "json"], help="Target format."
+    )
+    convert_parser.add_argument(
+        "-o", "--out", metavar="PATH", help="Write to PATH instead of stdout."
+    )
+
+    validate_parser = subparsers.add_parser(
+        "validate", help="Validate an ASCII level file, collecting all errors."
+    )
+    validate_parser.add_argument("file", help="Path to an ASCII level file, or - for stdin.")
+    validate_parser.add_argument(
+        "--pack", action="store_true", help="Treat input as an ASCII pack."
+    )
+    validate_parser.add_argument(
+        "--solve",
+        action="store_true",
+        help="Also solve and report uniqueness/difficulty (exhaustive).",
+    )
+
     return parser
 
 
+def _read_text_capped(filename):
+    if filename == "-":
+        raw = sys.stdin.buffer.read(_MAX_LEVEL_FILE_BYTES + 1)
+    else:
+        with open(filename, "rb") as file:
+            raw = file.read(_MAX_LEVEL_FILE_BYTES + 1)
+    if len(raw) > _MAX_LEVEL_FILE_BYTES:
+        raise ValueError(
+            f"Level file exceeds {_MAX_LEVEL_FILE_BYTES} bytes."
+        )
+    return raw.decode("utf-8")
+
+
 def _load_level(filename):
-    with open(filename, "r", encoding="utf-8") as file:
-        data = json.load(file)
+    def _no_dupes(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"Duplicate JSON key: {key!r}")
+            obj[key] = value
+        return obj
+
+    def _no_constants(token):
+        raise ValueError(f"Non-finite JSON number: {token}")
+
+    data = json.loads(
+        _read_text_capped(filename),
+        object_pairs_hook=_no_dupes,
+        parse_constant=_no_constants,
+    )
 
     if not isinstance(data, dict):
         raise ValueError("Expected a JSON object containing a level.")
@@ -187,6 +247,41 @@ def main(argv=None) -> int:
                 orientations = tuple(first)
             print(render_level(level, orientations))
             return 0
+
+        if args.command == "convert":
+            text = _read_text_capped(args.file)
+            is_json = text.lstrip().startswith("{")
+            if args.to == "ascii":
+                output = json_to_ascii(text) if is_json else text
+                if not is_json:
+                    report = validate_ascii(text)
+                    if not report["ok"]:
+                        raise ValueError("Input is not a valid ASCII level.")
+            else:
+                if is_json:
+                    level_from_json(text)  # strict validation, keep original
+                    output = text
+                else:
+                    output = ascii_to_json(text)
+            if args.out:
+                with open(args.out, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(output if output.endswith("\n") else output + "\n")
+            else:
+                sys.stdout.write(output if output.endswith("\n") else output + "\n")
+            return 0
+
+        if args.command == "validate":
+            text = _read_text_capped(args.file)
+            if args.pack and args.solve:
+                raise ValueError("--solve is not supported with --pack.")
+            if args.pack:
+                levels = parse_ascii_pack(text)
+                result = {"ok": True, "levels": len(levels)}
+                print(json.dumps(result))
+                return 0
+            result = validate_ascii(text, check_solvability=args.solve)
+            print(json.dumps(result))
+            return 0 if result["ok"] else 1
 
         if args.command == "verify":
             result = _verify_file(args.file)

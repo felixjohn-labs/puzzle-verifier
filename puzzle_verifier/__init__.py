@@ -14,6 +14,23 @@ from .core import (
     read_pack,
     verify_pack,
 )
+from .fast import fast_solve, fast_analyze_level
+from .formats import (
+    FormatIssue,
+    FormatError,
+    ParsedLevel,
+    level_to_ascii,
+    parse_ascii,
+    level_from_ascii,
+    validate_ascii,
+    level_to_json,
+    level_from_json,
+    ascii_to_json,
+    json_to_ascii,
+    levels_to_ascii,
+    parse_ascii_pack,
+    levels_from_ascii,
+)
 
 __all__ = [
     "Level",
@@ -29,5 +46,21 @@ __all__ = [
     "write_pack",
     "read_pack",
     "verify_pack",
+    "fast_solve",
+    "fast_analyze_level",
+    "FormatIssue",
+    "FormatError",
+    "ParsedLevel",
+    "level_to_ascii",
+    "parse_ascii",
+    "level_from_ascii",
+    "validate_ascii",
+    "level_to_json",
+    "level_from_json",
+    "ascii_to_json",
+    "json_to_ascii",
+    "levels_to_ascii",
+    "parse_ascii_pack",
+    "levels_from_ascii",
 ]
-__version__ = "0.3.0"
+__version__ = "0.4.0"

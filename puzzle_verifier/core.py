@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import time
-from collections.abc import Sequence
+from collections.abc import Sequence, Sized
 from inspect import signature
 from math import log2
 from os import PathLike
@@ -13,7 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from collections import Counter
 from dataclasses import dataclass
-from itertools import product
+from itertools import islice, product
 
 __all__ = [
     "Level",
@@ -41,6 +42,75 @@ _REFLECT = {
 }
 _MAX_MIRRORS = 18
 
+# Resource limits for untrusted input (level dicts and shared packs).
+# Legitimate boards are single-digit (benchmarks use at most 9x9 and
+# 10 mirrors; the sample pack holds five 7x7 levels), so these caps are
+# generous multiples of real use while bounding worst-case memory and
+# exhaustive-verification time. Violations raise ValueError naming the
+# limit and the offending value, before the expensive work is done.
+_MAX_BOARD_DIMENSION = 128
+_MAX_BOARD_CELLS = 16_384
+# A beam bends at most once per (mirror cell, incoming direction) state
+# before loop detection stops it, so no solution bends more than this.
+_MAX_BENDS = 4 * _MAX_MIRRORS
+_MAX_PACK_LEVELS = 1_000
+_MAX_BATCH_COUNT = 10_000
+_MAX_ATTEMPTS = 1_000_000
+_MAX_MANIFEST_BYTES = 64 * 1024
+_MAX_RECORD_BYTES = 1024 * 1024
+_MAX_PACK_BYTES = 32 * 1024 * 1024
+_MAX_CREATED_BY_CHARS = 200
+_MIN_SEED = -(2**63)
+_MAX_SEED = 2**63 - 1
+# Aggregate exhaustive-verification budget across a whole pack, in
+# orientation assignments: 32 levels at the 18-mirror cap, or 1,000
+# levels at 13 mirrors. One 18-mirror level is 262,144 assignments.
+_MAX_VERIFY_STATES = 1 << 23
+# Assignments alone do not bound beam steps on large boards, so
+# verification also has an estimated-work budget: per level,
+# assignments * (1 + (4*mirrors + 1) * max_dimension), an upper bound
+# on beam steps (at most 4*mirrors bends, each segment at most
+# max_dimension steps). The bound is loose; real paths are far shorter.
+_MAX_VERIFY_WORK = 1 << 33
+_MAX_CLAIM_STATES = 1 << _MAX_MIRRORS
+
+
+def _validate_dimensions(width: object, height: object) -> None:
+    """Validate board dimensions, including the resource caps."""
+    if any(type(n) is not int or n <= 0 for n in (width, height)):
+        raise ValueError("Width and height must be positive integers")
+    if (
+        width > _MAX_BOARD_DIMENSION
+        or height > _MAX_BOARD_DIMENSION
+        or width * height > _MAX_BOARD_CELLS
+    ):
+        # Bounded repr: interpolating an arbitrarily large int could
+        # itself fail or consume unbounded resources.
+        shown = [
+            str(n) if n <= 1_000_000 else f">{1_000_000}"
+            for n in (width, height)
+        ]
+        raise ValueError(
+            f"Board {shown[0]}x{shown[1]} exceeds the limit of "
+            f"{_MAX_BOARD_DIMENSION} cells per dimension and "
+            f"{_MAX_BOARD_CELLS} cells in total"
+        )
+
+
+def _bounded_cells(value: object, cap: int, label: str) -> list:
+    """Materialize a cell collection, rejecting more than cap entries.
+
+    Sized collections are length-checked before iteration; unsized
+    iterables are consumed only up to cap + 1 entries, so a hostile or
+    accidental huge iterator cannot force unbounded allocation.
+    """
+    if isinstance(value, Sized) and len(value) > cap:
+        raise ValueError(f"At most {cap} {label} are allowed")
+    cells = list(islice(iter(value), cap + 1))  # type: ignore[arg-type]
+    if len(cells) > cap:
+        raise ValueError(f"At most {cap} {label} are allowed")
+    return cells
+
 
 @dataclass(frozen=True)
 class Level:
@@ -55,17 +125,39 @@ class Level:
     mirrors: tuple[Cell, ...]
 
     def __post_init__(self) -> None:
-        """Validate dimensions, direction, cell bounds, and disjointness."""
-        if any(type(n) is not int or n <= 0 for n in (self.width, self.height)):
-            raise ValueError("Width and height must be positive integers")
+        """Validate dimensions, direction, cell bounds, and disjointness.
+
+        Boards are capped at 128 cells per dimension and 16,384 cells
+        in total, and at most 18 mirrors are allowed, so exhaustive
+        verification of any constructed level stays bounded.
+        """
+        _validate_dimensions(self.width, self.height)
         if not isinstance(self.direction, str) or self.direction not in _STEPS:
             raise ValueError("Direction must be N, E, S, or W")
         # Coerce to immutable containers so later mutation of a caller's
         # set/list (or exhaustion of an iterator) cannot corrupt the level.
-        object.__setattr__(self, "walls", frozenset(self.walls))
-        object.__setattr__(self, "mirrors", tuple(self.mirrors))
-        if len(self.mirrors) > _MAX_MIRRORS:
-            raise ValueError(f"At most {_MAX_MIRRORS} mirrors are allowed")
+        # Collection sizes are checked before materializing so oversized
+        # inputs are rejected without first copying them.
+        wall_cells = _bounded_cells(
+            self.walls, self.width * self.height, "walls"
+        )
+        # Validate shape, type, and bounds before hashing any cell
+        # into a set, so invalid coordinates (including huge ints)
+        # never reach a hash table.
+        for cell in wall_cells:
+            if not isinstance(cell, tuple) or len(cell) != 2:
+                raise ValueError("Each cell must be a coordinate pair")
+            x, y = cell
+            if type(x) is not int or type(y) is not int:
+                raise ValueError("Coordinates must be integers")
+            if not (0 <= x < self.width and 0 <= y < self.height):
+                raise ValueError(f"Cell out of bounds: {cell}")
+        object.__setattr__(self, "walls", frozenset(wall_cells))
+        object.__setattr__(
+            self,
+            "mirrors",
+            tuple(_bounded_cells(self.mirrors, _MAX_MIRRORS, "mirrors")),
+        )
 
         occupied: set[Cell] = set()
         for cell in (self.emitter, self.target, *self.walls, *self.mirrors):
@@ -94,29 +186,51 @@ class Level:
 
     @classmethod
     def from_dict(cls, d: dict) -> Level:
-        """Deserialize and validate a puzzle, preserving mirror order."""
+        """Deserialize and validate a puzzle, preserving mirror order.
+
+        Dimensions and collection sizes are validated before any cell
+        is converted, so oversized untrusted input is rejected without
+        processing it. Unknown extra keys are ignored for compatibility
+        with wrapped level files; pack records are stricter (see
+        read_pack). Coordinates must be genuine integers: bool, float,
+        and string coordinates are rejected, as are duplicates,
+        overlaps, and out-of-bounds cells.
+        """
         if not isinstance(d, dict):
             raise ValueError("Level must be a dictionary")
 
-        def cell(value: object) -> Cell:
-            if not isinstance(value, (list, tuple)) or len(value) != 2:
-                raise ValueError("Expected a coordinate pair")
-            x, y = value
-            if type(x) is not int or type(y) is not int:
-                raise ValueError("Coordinates must be integers")
-            return x, y
-
         try:
+            width, height = d["width"], d["height"]
+            _validate_dimensions(width, height)
+
+            def cell(value: object) -> Cell:
+                if not isinstance(value, (list, tuple)) or len(value) != 2:
+                    raise ValueError("Expected a coordinate pair")
+                x, y = value
+                if type(x) is not int or type(y) is not int:
+                    raise ValueError("Coordinates must be integers")
+                # Bounds before hashing: invalid coordinates never
+                # reach the wall frozenset or occupied set.
+                if not (0 <= x < width and 0 <= y < height):
+                    raise ValueError(f"Cell out of bounds: {(x, y)}")
+                return x, y
             if not isinstance(d["walls"], (list, tuple, set, frozenset)):
                 raise ValueError("Walls must be a collection of cells")
             if not isinstance(d["mirrors"], (list, tuple)):
                 raise ValueError("Mirrors must be an ordered sequence of cells")
+            if len(d["mirrors"]) > _MAX_MIRRORS:
+                raise ValueError(f"At most {_MAX_MIRRORS} mirrors are allowed")
+            if len(d["walls"]) > width * height:
+                raise ValueError(
+                    f"At most {width * height} walls are allowed on a "
+                    f"{width}x{height} board"
+                )
             walls = frozenset(cell(v) for v in d["walls"])
             if len(walls) != len(d["walls"]):
                 raise ValueError("Duplicate wall cells")
             return cls(
-                width=d["width"],
-                height=d["height"],
+                width=width,
+                height=height,
                 emitter=cell(d["emitter"]),
                 direction=d["direction"],
                 target=cell(d["target"]),
@@ -169,6 +283,10 @@ def _walk(
 
 def trace_beam(level: Level, orientations: Orientations) -> dict:
     """Trace one orientation assignment until target, wall, edge, or loop."""
+    if not isinstance(level, Level):
+        raise TypeError("level must be a Level instance")
+    if not isinstance(orientations, Sequence):
+        raise ValueError("orientations must be an ordered sequence")
     if len(orientations) != len(level.mirrors):
         raise ValueError("Expected one orientation per mirror")
     if any(o not in ("/", "\\") for o in orientations):
@@ -188,6 +306,8 @@ def trace_beam(level: Level, orientations: Orientations) -> dict:
 
 def solve(level: Level, limit: int = 1000) -> dict:
     """Exhaustively count solutions, retaining at most limit assignments."""
+    if not isinstance(level, Level):
+        raise TypeError("level must be a Level instance")
     if type(limit) is not int or limit < 0:
         raise ValueError("limit must be a nonnegative integer")
 
@@ -286,11 +406,19 @@ def generate_level(
     if any(type(n) is not int for n in
            (width, height, mirrors, walls, min_bends, max_attempts)):
         raise ValueError("Generation parameters must be integers")
-    if width <= 0 or height <= 0:
-        raise ValueError("Dimensions must be positive")
+    _validate_dimensions(width, height)
     if not 0 <= mirrors <= _MAX_MIRRORS or walls < 0 or min_bends < 0:
         raise ValueError("Invalid mirror, wall, or minimum bend count")
-    if mirrors + walls + 2 > width * height:
+    if min_bends > _MAX_BENDS:
+        raise ValueError(
+            f"min_bends must be at most {_MAX_BENDS}, the most bends "
+            "any solution can have"
+        )
+    if not 1 <= max_attempts <= _MAX_ATTEMPTS:
+        raise ValueError(
+            f"max_attempts must be between 1 and {_MAX_ATTEMPTS}"
+        )
+    if walls > width * height or mirrors + walls + 2 > width * height:
         raise RuntimeError("Not enough cells for the requested layout")
 
     for attempt in range(1, max_attempts + 1):
@@ -313,6 +441,10 @@ def generate_batch(seed: int, count: int, **kw) -> list[dict]:
     """Generate a reproducible batch of serialized levels and proofs."""
     if type(count) is not int or count < 0:
         raise ValueError("count must be a nonnegative integer")
+    if count > _MAX_BATCH_COUNT:
+        raise ValueError(f"count must be at most {_MAX_BATCH_COUNT}")
+    if type(seed) is int and not _MIN_SEED <= seed <= _MAX_SEED:
+        raise ValueError("seed must fit in a signed 64-bit integer")
     rng = random.Random(seed)
     batch = []
     for _ in range(count):
@@ -352,7 +484,11 @@ def render_level(
     ``\\``), or ``?`` when no orientations are given. When orientations
     are given, cells the beam passes through are marked ``*``.
     """
+    if not isinstance(level, Level):
+        raise TypeError("level must be a Level instance")
     if orientations is not None:
+        if not isinstance(orientations, Sequence):
+            raise ValueError("orientations must be an ordered sequence")
         if len(orientations) != len(level.mirrors):
             raise ValueError("Expected one orientation per mirror")
         if any(o not in ("/", "\\") for o in orientations):
@@ -658,12 +794,15 @@ def _pack_integer(
     value: object,
     label: str,
     minimum: int | None = None,
+    maximum: int | None = None,
 ) -> None:
     """Validate an integer without accepting bool as an integer."""
     if type(value) is not int:
         raise ValueError(f"{label} must be an integer")
     if minimum is not None and value < minimum:
         raise ValueError(f"{label} must be at least {minimum}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{label} must be at most {maximum}")
 
 
 def _pack_number(value: object, label: str, maximum: float) -> None:
@@ -686,6 +825,16 @@ def _validate_pack_params(params: dict) -> None:
 
     if params["mirrors"] > _MAX_MIRRORS:
         raise ValueError(f"At most {_MAX_MIRRORS} mirrors are allowed")
+    _validate_dimensions(params["width"], params["height"])
+    _pack_integer(
+        params["min_bends"], "generator_params.min_bends", 0, _MAX_BENDS
+    )
+    _pack_integer(
+        params["max_attempts"],
+        "generator_params.max_attempts",
+        1,
+        _MAX_ATTEMPTS,
+    )
 
     required = params["mirrors"] + params["walls"] + 2
     if required > params["width"] * params["height"]:
@@ -705,11 +854,18 @@ def _validate_pack_manifest(manifest: dict) -> None:
         )
 
     _pack_integer(manifest["seed"], "manifest.seed")
-    _pack_integer(manifest["count"], "manifest.count", 0)
+    if not _MIN_SEED <= manifest["seed"] <= _MAX_SEED:
+        raise ValueError("manifest.seed must fit in a signed 64-bit integer")
+    _pack_integer(manifest["count"], "manifest.count", 0, _MAX_PACK_LEVELS)
 
     created_by = manifest["created_by"]
     if not isinstance(created_by, str) or not created_by.strip():
         raise ValueError("manifest.created_by must be a nonempty string")
+    if len(created_by) > _MAX_CREATED_BY_CHARS:
+        raise ValueError(
+            f"manifest.created_by must be at most "
+            f"{_MAX_CREATED_BY_CHARS} characters"
+        )
 
     _validate_pack_params(manifest["generator_params"])
 
@@ -735,28 +891,37 @@ def _validate_pack_record(record: dict) -> Level:
 
     level = Level.from_dict(layout)
 
+    # Claims are capped at physically possible values (at most 18
+    # mirrors, hence at most 2**18 assignments and 72 bends; a beam
+    # path visits at most 4 states per board cell). A claim beyond
+    # these bounds is malformed, not merely incorrect.
     proof = record["proof"]
     _pack_fields(proof, _PACK_PROOF_FIELDS, "proof")
     for name in ("solution_count", "states_checked"):
-        _pack_integer(proof[name], f"proof.{name}", 0)
-    _pack_integer(proof["attempts"], "proof.attempts", 1)
+        _pack_integer(proof[name], f"proof.{name}", 0, _MAX_CLAIM_STATES)
+    _pack_integer(proof["attempts"], "proof.attempts", 1, _MAX_ATTEMPTS)
     if proof["bends"] is not None:
-        _pack_integer(proof["bends"], "proof.bends", 0)
+        _pack_integer(proof["bends"], "proof.bends", 0, _MAX_BENDS)
 
     difficulty = record["difficulty"]
     _pack_fields(difficulty, _PACK_DIFFICULTY_FIELDS, "difficulty")
 
-    for name in (
-        "solution_count",
-        "mirrors",
-        "states_checked",
-        "near_miss_count",
-    ):
-        _pack_integer(difficulty[name], f"difficulty.{name}", 0)
-
-    for name in ("solution_path_length", "bends"):
-        if difficulty[name] is not None:
-            _pack_integer(difficulty[name], f"difficulty.{name}", 0)
+    for name in ("solution_count", "states_checked", "near_miss_count"):
+        _pack_integer(
+            difficulty[name], f"difficulty.{name}", 0, _MAX_CLAIM_STATES
+        )
+    _pack_integer(
+        difficulty["mirrors"], "difficulty.mirrors", 0, _MAX_MIRRORS
+    )
+    if difficulty["solution_path_length"] is not None:
+        _pack_integer(
+            difficulty["solution_path_length"],
+            "difficulty.solution_path_length",
+            0,
+            4 * _MAX_BOARD_CELLS,
+        )
+    if difficulty["bends"] is not None:
+        _pack_integer(difficulty["bends"], "difficulty.bends", 0, _MAX_BENDS)
 
     if type(difficulty["unique"]) is not bool:
         raise ValueError("difficulty.unique must be a boolean")
@@ -934,8 +1099,33 @@ def write_pack(pack: dict, path: str | PathLike[str]) -> None:
     Content is staged in the destination's parent directory before
     publication. Structural validation does not establish uniqueness;
     use verify_pack() for exhaustive verification.
+
+    The serialized form must satisfy the same byte limits read_pack()
+    enforces (64 KiB manifest, 1 MiB per record, 32 MiB total), so a
+    pack written here can always be read back. Oversized packs raise
+    ValueError before anything is published.
     """
     _validate_pack(pack)
+    manifest_json = _pack_json(pack["manifest"])
+    if len(manifest_json) > _MAX_MANIFEST_BYTES:
+        raise ValueError(
+            f"Serialized manifest exceeds the {_MAX_MANIFEST_BYTES}-byte "
+            "limit for pack files"
+        )
+    record_json = [_pack_json(record) for record in pack["levels"]]
+    for index, encoded in enumerate(record_json):
+        if len(encoded) > _MAX_RECORD_BYTES:
+            raise ValueError(
+                f"levels[{index}]: serialized record exceeds the "
+                f"{_MAX_RECORD_BYTES}-byte limit for pack records"
+            )
+    total_bytes = len(manifest_json) + sum(
+        len(encoded) + 1 for encoded in record_json
+    )
+    if total_bytes > _MAX_PACK_BYTES:
+        raise ValueError(
+            f"Serialized pack exceeds the {_MAX_PACK_BYTES}-byte limit"
+        )
 
     destination = Path(path)
     jsonl = destination.suffix.lower() == ".jsonl"
@@ -973,10 +1163,10 @@ def write_pack(pack: dict, path: str | PathLike[str]) -> None:
             with staged.open(
                 "w", encoding="utf-8", newline="\n"
             ) as stream:
-                stream.write(_pack_json(pack["manifest"]))
+                stream.write(manifest_json)
                 stream.write("\n")
-                for record in pack["levels"]:
-                    stream.write(_pack_json(record))
+                for encoded in record_json:
+                    stream.write(encoded)
                     stream.write("\n")
         else:
             staged.mkdir()
@@ -1002,36 +1192,116 @@ def write_pack(pack: dict, path: str | PathLike[str]) -> None:
             staged.replace(destination)
 
 
-def _read_pack_object(path: Path) -> dict:
-    """Read a single JSON object from a required pack file."""
+def _read_pack_object(path: Path, max_bytes: int) -> tuple[dict, int]:
+    """Read one bounded JSON object from a required pack file.
+
+    Returns the object and the number of bytes read. The file size is
+    checked before reading and the read itself is capped, so a file
+    that grows between the check and the read is still bounded.
+    """
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"Missing or invalid pack file: {path}")
+    if path.stat().st_size > max_bytes:
+        raise ValueError(
+            f"{path}: file exceeds the {max_bytes}-byte limit for "
+            "pack files"
+        )
 
+    with path.open("rb") as stream:
+        raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(
+            f"{path}: file exceeds the {max_bytes}-byte limit for "
+            "pack files"
+        )
     try:
-        text = path.read_text(encoding="utf-8")
+        text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError(f"{path}: expected UTF-8 text") from exc
 
-    return _decode_pack_json(text, str(path))
+    return _decode_pack_json(text, str(path)), len(raw)
+
+
+def _read_bounded_line(
+    stream, limit: int, source: str
+) -> tuple[bytes, int] | None:
+    """Read one JSONL line of at most limit bytes, excluding terminator.
+
+    Returns (line, consumed) where consumed counts the raw bytes read
+    including the terminator, or None at end of file. Reading is
+    capped at limit + 2 bytes (allowing a CRLF terminator), so an
+    oversized line is rejected without allocating it in full. Exactly
+    one LF or CRLF terminator is stripped; a further trailing CR
+    means a blank CR-terminated line was present and is rejected.
+    Bare-CR line endings are not supported.
+    """
+    raw = stream.readline(limit + 2)
+    if not raw:
+        return None
+    line = raw
+    if line.endswith(b"\r\n"):
+        line = line[:-2]
+    elif line.endswith(b"\n"):
+        line = line[:-1]
+    if line.endswith(b"\r"):
+        raise ValueError(f"{source}: blank JSONL record")
+    if len(line) > limit:
+        raise ValueError(
+            f"{source}: line exceeds the {limit}-byte limit for "
+            "pack records"
+        )
+    return line, len(raw)
+
+
+def _decode_pack_line(line: bytes, source: str) -> dict:
+    """Decode one bounded JSONL line as UTF-8 JSON."""
+    try:
+        text = line.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{source}: expected UTF-8 text") from exc
+    return _decode_pack_json(text, source)
 
 
 def _read_pack_data(path: str | PathLike[str]) -> dict:
-    """Read either storage representation before record validation."""
+    """Read either storage representation before record validation.
+
+    Untrusted packs are size-bounded at every level: the manifest, each
+    record, and the pack as a whole have byte limits, checked before
+    the corresponding content is allocated or parsed. Symlinked pack
+    paths are rejected, as are symlinked files inside a pack directory.
+    """
     source = Path(path)
     records: list[dict] = []
 
+    if source.is_symlink():
+        raise ValueError(f"Pack source must not be a symlink: {source}")
+
     if source.is_dir():
-        manifest = _read_pack_object(source / "manifest.json")
+        manifest, total = _read_pack_object(
+            source / "manifest.json", _MAX_MANIFEST_BYTES
+        )
         _validate_pack_manifest(manifest)
 
         # Count actual files before iterating over a manifest-supplied
-        # count. This also detects stale or extra level files.
-        files = {
-            entry.name
-            for entry in source.iterdir()
-            if entry.name.startswith("level-")
-            and entry.name.endswith(".json")
-        }
+        # count. This also detects stale or extra level files. The
+        # scan itself is capped so a directory with a huge number of
+        # entries cannot force unbounded work.
+        files: set[str] = set()
+        entries = 0
+        # os.scandir iterates lazily; Path.iterdir() may materialize
+        # the whole listing before the entry cap can take effect.
+        with os.scandir(source) as listing:
+            for entry in listing:
+                entries += 1
+                if entries > _MAX_PACK_LEVELS + 64:
+                    raise ValueError(
+                        f"{source}: too many entries in pack directory "
+                        f"(limit {_MAX_PACK_LEVELS + 64})"
+                    )
+                if entry.name.startswith("level-") and entry.name.endswith(
+                    ".json"
+                ):
+                    files.add(entry.name)
         expected = manifest["count"]
         if len(files) != expected:
             raise ValueError(
@@ -1045,40 +1315,76 @@ def _read_pack_data(path: str | PathLike[str]) -> dict:
             filename = _pack_filename(number)
             if filename not in files:
                 raise ValueError(f"{source}: missing {filename}")
-            records.append(_read_pack_object(source / filename))
+            record, size = _read_pack_object(
+                source / filename,
+                min(_MAX_RECORD_BYTES, _MAX_PACK_BYTES - total),
+            )
+            total += size
+            # Validate before retaining, so malformed records are
+            # rejected one at a time instead of accumulating.
+            try:
+                _validate_pack_record(record)
+            except ValueError as exc:
+                raise ValueError(
+                    f"levels[{number - 1}]: {exc}"
+                ) from exc
+            records.append(record)
 
     else:
-        if source.is_symlink() or (source.exists() and not source.is_file()):
+        if source.exists() and not source.is_file():
             raise ValueError(f"Pack source must be a regular file: {source}")
         if source.suffix.lower() != ".jsonl":
             raise ValueError(
                 f"Expected a pack directory or .jsonl file: {source}"
             )
 
-        try:
-            with source.open("r", encoding="utf-8") as stream:
-                first_line = stream.readline()
-                if not first_line.strip():
-                    raise ValueError(f"{source}: missing manifest on line 1")
+        with source.open("rb") as stream:
+            first = _read_bounded_line(
+                stream, _MAX_MANIFEST_BYTES, f"{source}:1"
+            )
+            if first is None or not first[0].strip():
+                raise ValueError(f"{source}: missing manifest on line 1")
 
-                manifest = _decode_pack_json(first_line, f"{source}:1")
-                _validate_pack_manifest(manifest)
+            first_line, total = first
+            manifest = _decode_pack_line(first_line, f"{source}:1")
+            _validate_pack_manifest(manifest)
 
-                for line_number, line in enumerate(stream, start=2):
-                    if not line.strip():
-                        raise ValueError(
-                            f"{source}:{line_number}: blank JSONL record"
-                        )
-                    if len(records) >= manifest["count"]:
-                        raise ValueError(
-                            f"{source}:{line_number}: more records than "
-                            "declared in the manifest"
-                        )
-                    records.append(
-                        _decode_pack_json(line, f"{source}:{line_number}")
+            line_number = 1
+            while True:
+                line_number += 1
+                result = _read_bounded_line(
+                    stream, _MAX_RECORD_BYTES, f"{source}:{line_number}"
+                )
+                if result is None:
+                    break
+                line, consumed = result
+                total += consumed
+                if total > _MAX_PACK_BYTES:
+                    raise ValueError(
+                        f"{source}: pack exceeds the "
+                        f"{_MAX_PACK_BYTES}-byte limit"
                     )
-        except UnicodeDecodeError as exc:
-            raise ValueError(f"{source}: expected UTF-8 text") from exc
+                if not line.strip():
+                    raise ValueError(
+                        f"{source}:{line_number}: blank JSONL record"
+                    )
+                if len(records) >= manifest["count"]:
+                    raise ValueError(
+                        f"{source}:{line_number}: more records than "
+                        "declared in the manifest"
+                    )
+                record = _decode_pack_line(
+                    line, f"{source}:{line_number}"
+                )
+                # Validate before retaining, so malformed records are
+                # rejected one at a time instead of accumulating.
+                try:
+                    _validate_pack_record(record)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"levels[{len(records)}]: {exc}"
+                    ) from exc
+                records.append(record)
 
     return {"manifest": manifest, "levels": records}
 
@@ -1092,6 +1398,13 @@ def read_pack(path: str | PathLike[str]) -> dict:
 
     Stored proof and difficulty claims are not trusted or recomputed
     during reading. Call verify_pack() to check their correctness.
+
+    Untrusted packs are resource-bounded: at most 1,000 levels, a
+    64 KiB manifest, 1 MiB per level record, and 32 MiB per pack.
+    Oversized input raises ValueError before it is fully read or
+    parsed. Symlinked pack paths and files are rejected; ancestor
+    directories of the given path are trusted (a symlinked parent is
+    followed), and JSONL lines must end with LF or CRLF.
     """
     pack = _read_pack_data(path)
     _validate_pack(pack)
@@ -1124,6 +1437,12 @@ def verify_pack(path_or_pack: str | PathLike[str] | dict) -> dict:
     Generation attempts are historical metadata. Their allowed range is
     checked, but the exact attempt count and seed provenance are not
     certified by solving an already generated layout.
+
+    Verification is resource-bounded: if the pack's levels would
+    require examining more than 2**23 orientation assignments in
+    total, or an estimated 2**33 beam steps on large boards,
+    ValueError is raised before any level is analyzed. Split larger
+    packs to verify them.
     """
     if isinstance(path_or_pack, dict):
         pack = path_or_pack
@@ -1134,6 +1453,27 @@ def verify_pack(path_or_pack: str | PathLike[str] | dict) -> dict:
 
     layouts = _validate_pack(pack)
     params = pack["manifest"]["generator_params"]
+
+    # Bound total exhaustive work before analyzing anything, using the
+    # reconstructed layouts rather than manifest claims.
+    required_states = sum(1 << len(level.mirrors) for level in layouts)
+    if required_states > _MAX_VERIFY_STATES:
+        raise ValueError(
+            f"Pack verification requires {required_states} orientation "
+            f"assignments, exceeding the limit of {_MAX_VERIFY_STATES}; "
+            "split the pack to verify it"
+        )
+    estimated_work = sum(
+        (1 << len(level.mirrors))
+        * (1 + (4 * len(level.mirrors) + 1) * max(level.width, level.height))
+        for level in layouts
+    )
+    if estimated_work > _MAX_VERIFY_WORK:
+        raise ValueError(
+            f"Pack verification requires an estimated {estimated_work} "
+            f"beam steps, exceeding the limit of {_MAX_VERIFY_WORK}; "
+            "split the pack to verify it"
+        )
 
     results: list[dict] = []
     failures: list[int] = []
