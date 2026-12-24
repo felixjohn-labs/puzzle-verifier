@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import random
 import time
+from collections.abc import Sequence
+from inspect import signature
+from math import log2
+from os import PathLike
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from collections import Counter
 from dataclasses import dataclass
 from itertools import product
@@ -16,6 +23,12 @@ __all__ = [
     "generate_batch",
     "benchmark",
     "render_level",
+    "analyze_level",
+    "hint",
+    "generate_pack",
+    "write_pack",
+    "read_pack",
+    "verify_pack",
 ]
 
 Cell = tuple[int, int]
@@ -372,3 +385,837 @@ def render_level(
                 row.append(".")
         rows.append(" ".join(row))
     return "\n".join(rows)
+
+
+# ---------------------------------------------------------------------------
+# Difficulty analysis
+# ---------------------------------------------------------------------------
+
+_DIFFICULTY_BANDS = ("easy", "medium", "hard", "expert")
+
+
+def _difficulty(mirrors: int, near_misses: int) -> tuple[float, str]:
+    """Calculate the normalized difficulty score and its corresponding band."""
+    score = round(
+        100.0 * (0.75 * mirrors + 0.25 * log2(1 + near_misses))
+        / _MAX_MIRRORS,
+        2,
+    )
+    band = _DIFFICULTY_BANDS[min(int(score // 25), 3)]
+    return score, band
+
+
+def analyze_level(level: Level) -> dict:
+    """Exhaustively analyze a puzzle without retaining all assignments.
+
+    Every one of the 2**n orientation assignments is examined. For a
+    multi-solution puzzle, the reference solution is the first solution
+    in the same enumeration order used by solve().
+
+    Solution path length is the number of cells recorded by _walk(),
+    including the target and repeated cell visits, but excluding the
+    initial emitter position, blocking walls, and out-of-bounds steps.
+
+    A near miss is a non-solving assignment whose recorded path length
+    is at least the reference solution's path length. Looping assignments
+    are eligible under the same rule.
+
+    decoy_ratio = near_miss_count / number_of_non_solving_assignments
+
+    The ratio is zero if there are no non-solving assignments. If there
+    is no solution, path length and bends are None, near_miss_count and
+    decoy_ratio are zero, and difficulty is undefined.
+
+    Only uniquely solvable puzzles receive a difficulty score and band:
+
+        score = 100 * (0.75*n + 0.25*log2(1 + near_miss_count)) / 18
+
+    The denominator is the supported mirror limit. The mirror term
+    represents the logarithmic size of the search space; the near-miss
+    term rewards misleading alternatives without letting their exponential
+    growth dominate the score. Both terms are monotone, and the score
+    lies in [0, 100]. Scores are rounded to two decimal places.
+
+    Bands: easy [0, 25), medium [25, 50), hard [50, 75), expert [75, 100].
+
+    This is a structural heuristic, not a measured human solve-time model.
+    """
+    if not isinstance(level, Level):
+        raise TypeError("level must be a Level instance")
+
+    n = len(level.mirrors)
+    indices = {cell: i for i, cell in enumerate(level.mirrors)}
+
+    # Reuse the path buffer. Only the histogram of failed path lengths
+    # needs to survive between assignments.
+    path: list[Cell] = []
+    failed_lengths: Counter[int] = Counter()
+    solution_count = 0
+    states_checked = 0
+    solution_path_length: int | None = None
+    solution_bends: int | None = None
+
+    for orientations in product(("/", "\\"), repeat=n):
+        path.clear()
+        reason, bends = _walk(level, orientations, indices, path)
+        states_checked += 1
+
+        if reason == "target":
+            solution_count += 1
+            if solution_path_length is None:
+                solution_path_length = len(path)
+                solution_bends = bends
+        else:
+            failed_lengths[len(path)] += 1
+
+    near_miss_count = 0
+    if solution_path_length is not None:
+        near_miss_count = sum(
+            frequency
+            for length, frequency in failed_lengths.items()
+            if length >= solution_path_length
+        )
+
+    failures = states_checked - solution_count
+    decoy_ratio = near_miss_count / failures if failures else 0.0
+    unique = solution_count == 1
+
+    score: float | None = None
+    band: str | None = None
+    if unique:
+        score, band = _difficulty(n, near_miss_count)
+
+    return {
+        "solution_count": solution_count,
+        "unique": unique,
+        "mirrors": n,
+        "states_checked": states_checked,
+        "solution_path_length": solution_path_length,
+        "bends": solution_bends,
+        "near_miss_count": near_miss_count,
+        "decoy_ratio": decoy_ratio,
+        "difficulty_score": score,
+        "difficulty_band": band,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Hints
+# ---------------------------------------------------------------------------
+
+def hint(level: Level, current: Sequence[str] | None = None) -> dict:
+    """Reveal at most one correct mirror orientation.
+
+    Mirror indices are zero-based. Selection follows the correct beam's
+    path, not the possibly incorrect beam produced by current.
+
+    When current is supplied, select the first incorrectly oriented
+    mirror and report the total number of incorrect mirrors. When omitted,
+    select the first mirror on the solution path; wrong_count is
+    then None and all_correct is False (a mirror still needs setting).
+
+    If all orientations are already correct, or there are no mirrors,
+    mirror_index, cell, and orientation are None and all_correct is True.
+
+    Raise ValueError for invalid orientations, an unsolvable puzzle, or
+    a puzzle with multiple solutions.
+    """
+    if not isinstance(level, Level):
+        raise TypeError("level must be a Level instance")
+
+    supplied: Orientations | None = None
+    if current is not None:
+        if not isinstance(current, Sequence):
+            raise ValueError("current must be an ordered orientation sequence")
+
+        supplied = tuple(current)
+        if len(supplied) != len(level.mirrors):
+            raise ValueError("Expected one orientation per mirror")
+        if any(o not in ("/", "\\") for o in supplied):
+            raise ValueError("Mirror orientations must be '/' or '\\'")
+
+    result = solve(level, limit=1)
+    count = result["solution_count"]
+
+    if count == 0:
+        raise ValueError("Cannot provide a hint: the level is unsolvable")
+    if count != 1:
+        raise ValueError(
+            f"Cannot provide a hint: the level has {count} solutions; "
+            "exactly one is required"
+        )
+
+    solution: Orientations = result["first_solution"]
+    wrong_count = (
+        sum(actual != correct for actual, correct in zip(supplied, solution))
+        if supplied is not None
+        else None
+    )
+
+    if not solution or wrong_count == 0:
+        return {
+            "mirror_index": None,
+            "cell": None,
+            "orientation": None,
+            "wrong_count": wrong_count,
+            "all_correct": True,
+        }
+
+    indices = {cell: i for i, cell in enumerate(level.mirrors)}
+    path = trace_beam(level, solution)["path"]
+
+    for cell in path:
+        index = indices.get(cell)
+        if index is None:
+            continue
+        if supplied is not None and supplied[index] == solution[index]:
+            continue
+
+        return {
+            "mirror_index": index,
+            "cell": cell,
+            "orientation": solution[index],
+            "wrong_count": wrong_count,
+            "all_correct": False,
+        }
+
+    # An unvisited mirror could be flipped without changing the solution,
+    # contradicting uniqueness. Reaching here indicates an internal error.
+    raise RuntimeError("Unique solution did not visit every required mirror")
+
+
+# ---------------------------------------------------------------------------
+# Level packs: format and validation
+# ---------------------------------------------------------------------------
+
+_PACK_FORMAT_VERSION = 1
+_PACK_CREATED_BY = "puzzle-verifier/0.3.0"
+
+# Keep effective generator defaults synchronized with generate_level().
+_PACK_GENERATOR_DEFAULTS = {
+    name: parameter.default
+    for name, parameter in signature(generate_level).parameters.items()
+    if name != "rng"
+}
+
+_PACK_MANIFEST_FIELDS = (
+    "format_version",
+    "seed",
+    "count",
+    "generator_params",
+    "created_by",
+)
+
+_PACK_LEVEL_FIELDS = (
+    "width",
+    "height",
+    "emitter",
+    "direction",
+    "target",
+    "walls",
+    "mirrors",
+)
+
+_PACK_PROOF_FIELDS = (
+    "solution_count",
+    "bends",
+    "attempts",
+    "states_checked",
+)
+
+_PACK_DIFFICULTY_FIELDS = (
+    "solution_count",
+    "unique",
+    "mirrors",
+    "states_checked",
+    "solution_path_length",
+    "bends",
+    "near_miss_count",
+    "decoy_ratio",
+    "difficulty_score",
+    "difficulty_band",
+)
+
+
+def _pack_fields(value: object, fields: tuple[str, ...], label: str) -> None:
+    """Require an object with exactly the fields defined by the format."""
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} must be a JSON object")
+
+    expected = set(fields)
+    missing = expected.difference(value)
+    unexpected = value.keys() - expected
+
+    if missing:
+        names = ", ".join(sorted(missing))
+        raise ValueError(f"{label} is missing field(s): {names}")
+    if unexpected:
+        names = ", ".join(sorted(repr(key) for key in unexpected))
+        raise ValueError(f"{label} has unexpected field(s): {names}")
+
+
+def _pack_integer(
+    value: object,
+    label: str,
+    minimum: int | None = None,
+) -> None:
+    """Validate an integer without accepting bool as an integer."""
+    if type(value) is not int:
+        raise ValueError(f"{label} must be an integer")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{label} must be at least {minimum}")
+
+
+def _pack_number(value: object, label: str, maximum: float) -> None:
+    """Validate a finite, nonnegative number within a closed interval."""
+    if type(value) not in (int, float) or not 0 <= value <= maximum:
+        raise ValueError(f"{label} must be a finite number in [0, {maximum}]")
+
+
+def _validate_pack_params(params: dict) -> None:
+    """Validate effective generator parameters, including empty packs."""
+    _pack_fields(
+        params,
+        tuple(_PACK_GENERATOR_DEFAULTS),
+        "manifest.generator_params",
+    )
+
+    for name, value in params.items():
+        minimum = 1 if name in ("width", "height", "max_attempts") else 0
+        _pack_integer(value, f"generator_params.{name}", minimum)
+
+    if params["mirrors"] > _MAX_MIRRORS:
+        raise ValueError(f"At most {_MAX_MIRRORS} mirrors are allowed")
+
+    required = params["mirrors"] + params["walls"] + 2
+    if required > params["width"] * params["height"]:
+        raise ValueError("Not enough cells for the requested layout")
+
+
+def _validate_pack_manifest(manifest: dict) -> None:
+    """Validate a version-1 pack manifest without generating any levels."""
+    _pack_fields(manifest, _PACK_MANIFEST_FIELDS, "manifest")
+
+    version = manifest["format_version"]
+    _pack_integer(version, "manifest.format_version")
+    if version != _PACK_FORMAT_VERSION:
+        raise ValueError(
+            f"Unsupported pack format version {version}; "
+            f"expected {_PACK_FORMAT_VERSION}"
+        )
+
+    _pack_integer(manifest["seed"], "manifest.seed")
+    _pack_integer(manifest["count"], "manifest.count", 0)
+
+    created_by = manifest["created_by"]
+    if not isinstance(created_by, str) or not created_by.strip():
+        raise ValueError("manifest.created_by must be a nonempty string")
+
+    _validate_pack_params(manifest["generator_params"])
+
+
+def _validate_pack_record(record: dict) -> Level:
+    """Validate record structure and reconstruct its immutable layout.
+
+    Validate the types and ranges of claims here, but leave checking
+    their truth to verify_pack().
+    """
+    _pack_fields(record, ("level", "proof", "difficulty"), "record")
+
+    layout = record["level"]
+    _pack_fields(layout, _PACK_LEVEL_FIELDS, "level")
+
+    for name in ("emitter", "target", "walls", "mirrors"):
+        if not isinstance(layout[name], list):
+            raise ValueError(f"level.{name} must be a JSON array")
+
+    for name in ("walls", "mirrors"):
+        if any(not isinstance(cell, list) for cell in layout[name]):
+            raise ValueError(f"level.{name} must contain coordinate arrays")
+
+    level = Level.from_dict(layout)
+
+    proof = record["proof"]
+    _pack_fields(proof, _PACK_PROOF_FIELDS, "proof")
+    for name in ("solution_count", "states_checked"):
+        _pack_integer(proof[name], f"proof.{name}", 0)
+    _pack_integer(proof["attempts"], "proof.attempts", 1)
+    if proof["bends"] is not None:
+        _pack_integer(proof["bends"], "proof.bends", 0)
+
+    difficulty = record["difficulty"]
+    _pack_fields(difficulty, _PACK_DIFFICULTY_FIELDS, "difficulty")
+
+    for name in (
+        "solution_count",
+        "mirrors",
+        "states_checked",
+        "near_miss_count",
+    ):
+        _pack_integer(difficulty[name], f"difficulty.{name}", 0)
+
+    for name in ("solution_path_length", "bends"):
+        if difficulty[name] is not None:
+            _pack_integer(difficulty[name], f"difficulty.{name}", 0)
+
+    if type(difficulty["unique"]) is not bool:
+        raise ValueError("difficulty.unique must be a boolean")
+
+    _pack_number(difficulty["decoy_ratio"], "difficulty.decoy_ratio", 1.0)
+
+    score = difficulty["difficulty_score"]
+    if score is not None:
+        _pack_number(score, "difficulty.difficulty_score", 100.0)
+
+    band = difficulty["difficulty_band"]
+    if band is not None and band not in _DIFFICULTY_BANDS:
+        raise ValueError(
+            "difficulty.difficulty_band must be easy, medium, hard, "
+            "expert, or null"
+        )
+
+    return level
+
+
+def _validate_pack(pack: dict) -> list[Level]:
+    """Validate a complete pack and return its reconstructed layouts."""
+    _pack_fields(pack, ("manifest", "levels"), "pack")
+    _validate_pack_manifest(pack["manifest"])
+
+    records = pack["levels"]
+    if not isinstance(records, list):
+        raise ValueError("pack.levels must be a JSON array")
+
+    expected = pack["manifest"]["count"]
+    if len(records) != expected:
+        raise ValueError(
+            f"Manifest declares {expected} levels, found {len(records)}"
+        )
+
+    layouts: list[Level] = []
+    for index, record in enumerate(records):
+        try:
+            layouts.append(_validate_pack_record(record))
+        except ValueError as exc:
+            raise ValueError(f"levels[{index}]: {exc}") from exc
+
+    return layouts
+
+
+# ---------------------------------------------------------------------------
+# Level packs: generation
+# ---------------------------------------------------------------------------
+
+def generate_pack(
+    seed: int,
+    count: int,
+    *,
+    created_by: str = _PACK_CREATED_BY,
+    **gen_kw,
+) -> dict:
+    """Generate a deterministic, JSON-compatible level pack.
+
+    The manifest records the seed, actual requested count, format version,
+    creator version string, and all effective generate_level() parameters,
+    including defaults.
+
+    Level generation uses one seeded Random instance, matching the random
+    stream used by generate_batch(). Each accepted level is independently
+    analyzed for difficulty.
+
+    No timestamps, timings, or environment-dependent metadata are added.
+    An empty pack is valid. Generation failures propagate to the caller;
+    a partial pack is never returned.
+    """
+    params = {**_PACK_GENERATOR_DEFAULTS, **gen_kw}
+    manifest = {
+        "format_version": _PACK_FORMAT_VERSION,
+        "seed": seed,
+        "count": count,
+        "generator_params": params,
+        "created_by": created_by,
+    }
+    _validate_pack_manifest(manifest)
+
+    rng = random.Random(seed)
+    records: list[dict] = []
+
+    for _ in range(count):
+        level, proof = generate_level(rng, **params)
+        difficulty = analyze_level(level)
+
+        # Never publish contradictory results from the two exhaustive
+        # computations, even if a future implementation changes either one.
+        if any(
+            proof[name] != difficulty[name]
+            for name in ("solution_count", "bends", "states_checked")
+        ):
+            raise RuntimeError("Generation proof disagrees with level analysis")
+
+        records.append({
+            "level": level.to_dict(),
+            "proof": proof,
+            "difficulty": difficulty,
+        })
+
+    return {"manifest": manifest, "levels": records}
+
+
+# ---------------------------------------------------------------------------
+# Level packs: serialization
+# ---------------------------------------------------------------------------
+
+def _pack_json(value: dict) -> str:
+    """Encode one deterministic JSON object without a trailing newline."""
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+
+
+def _pack_object(pairs: list[tuple[str, object]]) -> dict:
+    """Reject duplicate JSON keys instead of silently keeping the last."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
+
+
+def _pack_constant(value: str) -> None:
+    """Reject nonstandard JSON constants such as NaN and Infinity."""
+    raise ValueError(f"Invalid JSON numeric constant: {value}")
+
+
+def _decode_pack_json(text: str, source: str) -> dict:
+    """Decode a JSON object with source-aware diagnostics."""
+    try:
+        value = json.loads(
+            text,
+            object_pairs_hook=_pack_object,
+            parse_constant=_pack_constant,
+        )
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"{source}: invalid JSON: {exc}") from exc
+
+    if not isinstance(value, dict):
+        raise ValueError(f"{source}: expected a JSON object")
+    return value
+
+
+def _pack_filename(number: int) -> str:
+    """Return a one-based filename with a minimum of three digits."""
+    return f"level-{number:03d}.json"
+
+
+def _write_pack_object(path: Path, value: dict) -> None:
+    """Write one JSON object using UTF-8 and canonical LF termination."""
+    with path.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(_pack_json(value))
+        stream.write("\n")
+
+
+def write_pack(pack: dict, path: str | PathLike[str]) -> None:
+    """Write a validated pack as JSONL or as a directory.
+
+    A .jsonl destination contains the bare manifest on line one, followed
+    by one complete level record per line.
+
+    Other destinations are directories containing manifest.json and
+    level-001.json, level-002.json, ... in generation order.
+
+    JSONL files may be replaced. Directory destinations must be new or
+    empty, preventing accidental deletion or mixing of existing files.
+
+    Content is staged in the destination's parent directory before
+    publication. Structural validation does not establish uniqueness;
+    use verify_pack() for exhaustive verification.
+    """
+    _validate_pack(pack)
+
+    destination = Path(path)
+    jsonl = destination.suffix.lower() == ".jsonl"
+
+    if jsonl:
+        if destination.is_dir():
+            raise IsADirectoryError(
+                f"JSONL destination is a directory: {destination}"
+            )
+        if destination.is_symlink() or (
+            destination.exists() and not destination.is_file()
+        ):
+            raise FileExistsError(
+                f"JSONL destination must be a regular file: {destination}"
+            )
+    elif destination.exists() or destination.is_symlink():
+        if (
+            destination.is_symlink()
+            or not destination.is_dir()
+            or any(destination.iterdir())
+        ):
+            raise FileExistsError(
+                f"Pack directory must be new or empty: {destination}"
+            )
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    with TemporaryDirectory(
+        prefix=".puzzle-pack-",
+        dir=destination.parent,
+    ) as temporary:
+        staged = Path(temporary) / "pack"
+
+        if jsonl:
+            with staged.open(
+                "w", encoding="utf-8", newline="\n"
+            ) as stream:
+                stream.write(_pack_json(pack["manifest"]))
+                stream.write("\n")
+                for record in pack["levels"]:
+                    stream.write(_pack_json(record))
+                    stream.write("\n")
+        else:
+            staged.mkdir()
+            _write_pack_object(staged / "manifest.json", pack["manifest"])
+
+            for number, record in enumerate(pack["levels"], start=1):
+                _write_pack_object(
+                    staged / _pack_filename(number),
+                    record,
+                )
+
+        if jsonl:
+            if destination.exists():
+                # Preserve the replaced file's permission bits.
+                staged.chmod(destination.stat().st_mode & 0o777)
+            staged.replace(destination)
+        elif destination.exists():
+            # Existing empty directory (including "."): move staged
+            # children in instead of removing the directory itself.
+            for child in sorted(staged.iterdir()):
+                child.replace(destination / child.name)
+        else:
+            staged.replace(destination)
+
+
+def _read_pack_object(path: Path) -> dict:
+    """Read a single JSON object from a required pack file."""
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Missing or invalid pack file: {path}")
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path}: expected UTF-8 text") from exc
+
+    return _decode_pack_json(text, str(path))
+
+
+def _read_pack_data(path: str | PathLike[str]) -> dict:
+    """Read either storage representation before record validation."""
+    source = Path(path)
+    records: list[dict] = []
+
+    if source.is_dir():
+        manifest = _read_pack_object(source / "manifest.json")
+        _validate_pack_manifest(manifest)
+
+        # Count actual files before iterating over a manifest-supplied
+        # count. This also detects stale or extra level files.
+        files = {
+            entry.name
+            for entry in source.iterdir()
+            if entry.name.startswith("level-")
+            and entry.name.endswith(".json")
+        }
+        expected = manifest["count"]
+        if len(files) != expected:
+            raise ValueError(
+                f"{source}: manifest declares {expected} levels, "
+                f"found {len(files)} level files"
+            )
+
+        # Numeric order, rather than lexical sorting, also works for
+        # packs containing more than 999 levels.
+        for number in range(1, expected + 1):
+            filename = _pack_filename(number)
+            if filename not in files:
+                raise ValueError(f"{source}: missing {filename}")
+            records.append(_read_pack_object(source / filename))
+
+    else:
+        if source.is_symlink() or (source.exists() and not source.is_file()):
+            raise ValueError(f"Pack source must be a regular file: {source}")
+        if source.suffix.lower() != ".jsonl":
+            raise ValueError(
+                f"Expected a pack directory or .jsonl file: {source}"
+            )
+
+        try:
+            with source.open("r", encoding="utf-8") as stream:
+                first_line = stream.readline()
+                if not first_line.strip():
+                    raise ValueError(f"{source}: missing manifest on line 1")
+
+                manifest = _decode_pack_json(first_line, f"{source}:1")
+                _validate_pack_manifest(manifest)
+
+                for line_number, line in enumerate(stream, start=2):
+                    if not line.strip():
+                        raise ValueError(
+                            f"{source}:{line_number}: blank JSONL record"
+                        )
+                    if len(records) >= manifest["count"]:
+                        raise ValueError(
+                            f"{source}:{line_number}: more records than "
+                            "declared in the manifest"
+                        )
+                    records.append(
+                        _decode_pack_json(line, f"{source}:{line_number}")
+                    )
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{source}: expected UTF-8 text") from exc
+
+    return {"manifest": manifest, "levels": records}
+
+
+def read_pack(path: str | PathLike[str]) -> dict:
+    """Read and structurally validate a JSONL or directory pack.
+
+    Returns the same JSON-compatible structure as generate_pack().
+    Invalid format versions, malformed records, invalid layouts, missing
+    files, duplicate JSON keys, and inconsistent counts are rejected.
+
+    Stored proof and difficulty claims are not trusted or recomputed
+    during reading. Call verify_pack() to check their correctness.
+    """
+    pack = _read_pack_data(path)
+    _validate_pack(pack)
+    return pack
+
+
+# ---------------------------------------------------------------------------
+# Level packs: exhaustive verification
+# ---------------------------------------------------------------------------
+
+def verify_pack(path_or_pack: str | PathLike[str] | dict) -> dict:
+    """Exhaustively verify every level and check all reproducible claims.
+
+    Accept a pack dictionary, a JSONL filename, or a pack directory.
+    Malformed packs raise ValueError. Well-formed but incorrect claims
+    produce per-level errors without stopping verification of later levels.
+
+    Each result contains a zero-based index, recomputed analysis metrics,
+    an ok flag, and a list of errors.
+
+    Summary fields:
+        count: number of verified levels.
+        states_checked: total assignments actually examined.
+        all_unique: whether every layout has exactly one solution.
+        ok: whether every layout is unique and all checked claims agree.
+        failures: zero-based indices of records whose ok flag is False.
+
+    Empty packs have all_unique=True and ok=True.
+
+    Generation attempts are historical metadata. Their allowed range is
+    checked, but the exact attempt count and seed provenance are not
+    certified by solving an already generated layout.
+    """
+    if isinstance(path_or_pack, dict):
+        pack = path_or_pack
+    elif isinstance(path_or_pack, (str, PathLike)):
+        pack = _read_pack_data(path_or_pack)
+    else:
+        raise TypeError("Expected a pack dictionary or filesystem path")
+
+    layouts = _validate_pack(pack)
+    params = pack["manifest"]["generator_params"]
+
+    results: list[dict] = []
+    failures: list[int] = []
+    total_states = 0
+    all_unique = True
+
+    for index, (level, record) in enumerate(zip(layouts, pack["levels"])):
+        actual = analyze_level(level)
+        proof = record["proof"]
+        stored = record["difficulty"]
+        errors: list[str] = []
+
+        total_states += actual["states_checked"]
+
+        if not actual["unique"]:
+            all_unique = False
+            errors.append(
+                f"Expected exactly one solution, found "
+                f"{actual['solution_count']}"
+            )
+
+        # Compare against the manifest's effective generator constraints.
+        layout_params = {
+            "width": level.width,
+            "height": level.height,
+            "mirrors": len(level.mirrors),
+            "walls": len(level.walls),
+        }
+        for name, observed in layout_params.items():
+            expected = params[name]
+            if observed != expected:
+                errors.append(
+                    f"generator_params.{name}: expected {expected}, "
+                    f"found {observed}"
+                )
+
+        if (
+            actual["bends"] is not None
+            and actual["bends"] < params["min_bends"]
+        ):
+            errors.append(
+                f"Minimum bends not met: expected at least "
+                f"{params['min_bends']}, found {actual['bends']}"
+            )
+
+        if proof["attempts"] > params["max_attempts"]:
+            errors.append(
+                f"proof.attempts exceeds max_attempts: "
+                f"{proof['attempts']} > {params['max_attempts']}"
+            )
+
+        for name in ("solution_count", "bends", "states_checked"):
+            if proof[name] != actual[name]:
+                errors.append(
+                    f"proof.{name}: stored {proof[name]!r}, "
+                    f"recomputed {actual[name]!r}"
+                )
+
+        # The canonical JSON float representation round-trips exactly,
+        # so no tolerance is needed for these deterministic calculations.
+        for name in _PACK_DIFFICULTY_FIELDS:
+            if stored[name] != actual[name]:
+                errors.append(
+                    f"difficulty.{name}: stored {stored[name]!r}, "
+                    f"recomputed {actual[name]!r}"
+                )
+
+        if errors:
+            failures.append(index)
+
+        results.append({
+            "index": index,
+            **actual,
+            "ok": not errors,
+            "errors": errors,
+        })
+
+    return {
+        "count": len(results),
+        "states_checked": total_states,
+        "all_unique": all_unique,
+        "ok": not failures,
+        "failures": failures,
+        "results": results,
+    }

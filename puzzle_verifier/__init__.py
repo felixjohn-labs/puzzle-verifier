@@ -7,6 +7,12 @@ from .core import (
     generate_batch,
     benchmark,
     render_level,
+    analyze_level,
+    hint,
+    generate_pack,
+    write_pack,
+    read_pack,
+    verify_pack,
 )
 
 __all__ = [
@@ -17,5 +23,11 @@ __all__ = [
     "generate_batch",
     "benchmark",
     "render_level",
+    "analyze_level",
+    "hint",
+    "generate_pack",
+    "write_pack",
+    "read_pack",
+    "verify_pack",
 ]
-__version__ = "0.2.0"
+__version__ = "0.3.0"

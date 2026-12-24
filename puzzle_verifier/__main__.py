@@ -1,13 +1,19 @@
 import argparse
 import json
 import sys
+from collections import Counter
 
 from puzzle_verifier.core import (
     Level,
+    analyze_level,
     benchmark,
     generate_batch,
+    generate_pack,
+    hint,
     render_level,
     solve,
+    verify_pack,
+    write_pack,
 )
 
 
@@ -53,6 +59,44 @@ def _build_parser():
         help="Overlay the first solution's orientations and beam path.",
     )
 
+    analyze_parser = subparsers.add_parser(
+        "analyze", help="Analyze a puzzle's solution and difficulty."
+    )
+    analyze_parser.add_argument("file", help="Path to a level JSON file.")
+
+    hint_parser = subparsers.add_parser(
+        "hint", help="Get a hint for a uniquely solvable puzzle."
+    )
+    hint_parser.add_argument("file", help="Path to a level JSON file.")
+    hint_parser.add_argument(
+        "--current",
+        metavar="STR",
+        help="Current mirror orientations, one '/' or '\\' per mirror.",
+    )
+
+    pack_parser = subparsers.add_parser(
+        "pack", help="Generate and write a puzzle pack."
+    )
+    pack_parser.add_argument(
+        "--out",
+        required=True,
+        metavar="PATH",
+        help="Output path for a .jsonl file or pack directory.",
+    )
+    _add_generation_arguments(pack_parser, default_count=1)
+
+    verify_pack_parser = subparsers.add_parser(
+        "verify-pack", help="Verify all puzzles in a pack."
+    )
+    verify_pack_parser.add_argument(
+        "path", help="Path to a .jsonl file or pack directory."
+    )
+    verify_pack_parser.add_argument(
+        "--full",
+        action="store_true",
+        help="Include individual puzzle verification results.",
+    )
+
     return parser
 
 
@@ -83,6 +127,45 @@ def _verify_file(filename):
     }
 
 
+def _hint_file(filename, current):
+    level = _load_level(filename)
+
+    if current is not None:
+        mirror_count = len(level.mirrors)
+        if len(current) != mirror_count:
+            raise ValueError(
+                f"--current must contain exactly {mirror_count} characters "
+                f"(one per mirror), got {len(current)}."
+            )
+        if any(char not in "/\\" for char in current):
+            raise ValueError(
+                "--current must contain only '/' and '\\' characters."
+            )
+        current = tuple(current)
+
+    result = hint(level, current=current)
+    if result["cell"] is not None:
+        result["cell"] = list(result["cell"])
+
+    return result
+
+
+def _generate_pack(out, options):
+    pack = generate_pack(**options)
+    write_pack(pack, out)
+
+    difficulty_bands = Counter(
+        entry["difficulty"]["difficulty_band"] for entry in pack["levels"]
+    )
+
+    return {
+        "out": out,
+        "count": len(pack["levels"]),
+        "seed": options["seed"],
+        "difficulty_bands": dict(difficulty_bands),
+    }
+
+
 def main(argv=None) -> int:
     parser = _build_parser()
 
@@ -92,6 +175,8 @@ def main(argv=None) -> int:
         return exc.code
 
     try:
+        exit_code = 0
+
         if args.command == "render":
             level = _load_level(args.file)
             orientations = None
@@ -102,8 +187,18 @@ def main(argv=None) -> int:
                 orientations = tuple(first)
             print(render_level(level, orientations))
             return 0
+
         if args.command == "verify":
             result = _verify_file(args.file)
+        elif args.command == "analyze":
+            result = analyze_level(_load_level(args.file))
+        elif args.command == "hint":
+            result = _hint_file(args.file, args.current)
+        elif args.command == "verify-pack":
+            result = dict(verify_pack(args.path))
+            if not args.full:
+                result.pop("results", None)
+            exit_code = 0 if result["ok"] else 1
         else:
             options = {
                 "seed": args.seed,
@@ -117,11 +212,13 @@ def main(argv=None) -> int:
 
             if args.command == "generate":
                 result = generate_batch(**options)
+            elif args.command == "pack":
+                result = _generate_pack(args.out, options)
             else:
                 result = benchmark(**options)
 
         print(json.dumps(result))
-        return 0
+        return exit_code
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
