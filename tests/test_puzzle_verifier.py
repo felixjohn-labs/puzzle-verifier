@@ -6,7 +6,14 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from puzzle_verifier.__main__ import main
-from puzzle_verifier.core import Level, generate_batch, solve, trace_beam
+from puzzle_verifier.core import (
+    Level,
+    benchmark,
+    generate_batch,
+    render_level,
+    solve,
+    trace_beam,
+)
 
 
 GENERATION_OPTIONS = {
@@ -453,3 +460,137 @@ class TestRegressions(unittest.TestCase):
     def test_iterator_walls_not_consumed(self):
         level = Level(3, 1, (0, 0), "E", (2, 0), iter([(1, 0)]), ())
         self.assertEqual(trace_beam(level, ())["exit_reason"], "wall")
+
+
+class TestRender(unittest.TestCase):
+    def test_render_without_orientations(self):
+        level = make_level(target=(2, 0), walls=((4, 4),), mirrors=((2, 2),))
+        art = render_level(level)
+        rows = art.splitlines()
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(rows[2].split()[0], ">")  # emitter firing east
+        self.assertEqual(rows[0].split()[2], "T")
+        self.assertEqual(rows[4].split()[4], "#")
+        self.assertEqual(rows[2].split()[2], "?")
+
+    def test_render_with_solution_marks_beam(self):
+        level = make_level(target=(2, 0), mirrors=((2, 2),))
+        art = render_level(level, ("/",))
+        rows = [row.split() for row in art.splitlines()]
+        self.assertEqual(rows[2][2], "/")
+        self.assertEqual(rows[2][1], "*")
+        self.assertEqual(rows[1][2], "*")
+
+    def test_render_rejects_wrong_orientation_count(self):
+        level = make_level(mirrors=((2, 2),))
+        with self.assertRaises(ValueError):
+            render_level(level, ())
+        with self.assertRaises(ValueError):
+            render_level(level, ("x",))
+
+
+class TestExamples(unittest.TestCase):
+    def test_all_example_levels_are_unique(self):
+        examples = sorted(
+            (Path(__file__).resolve().parent.parent / "examples").glob("*.json")
+        )
+        self.assertGreaterEqual(len(examples), 4)
+        for path in examples:
+            with self.subTest(path=path.name):
+                level = Level.from_dict(json.loads(path.read_text()))
+                result = solve(level)
+                self.assertEqual(result["solution_count"], 1)
+                self.assertEqual(
+                    result["states_checked"], 2 ** len(level.mirrors)
+                )
+
+
+class TestEdgeCases(unittest.TestCase):
+    def test_solve_limit_zero_counts_without_retaining(self):
+        level = make_level(mirrors=((1, 1),))
+        result = solve(level, limit=0)
+        self.assertEqual(result["solution_count"], 2)
+        self.assertEqual(result["solutions"], [])
+        self.assertIsNotNone(result["first_solution"])
+
+    def test_solve_rejects_negative_limit(self):
+        with self.assertRaises(ValueError):
+            solve(make_level(), limit=-1)
+
+    def test_trace_rejects_bad_orientations(self):
+        level = make_level(mirrors=((2, 2),))
+        with self.assertRaises(ValueError):
+            trace_beam(level, ())
+        with self.assertRaises(ValueError):
+            trace_beam(level, ("x",))
+
+    def test_from_dict_missing_and_duplicate_fields(self):
+        data = make_level(walls=((1, 1),)).to_dict()
+        del data["target"]
+        with self.assertRaises(ValueError):
+            Level.from_dict(data)
+        data = make_level().to_dict()
+        data["walls"] = [[1, 1], [1, 1]]
+        with self.assertRaises(ValueError):
+            Level.from_dict(data)
+        with self.assertRaises(ValueError):
+            Level.from_dict([1, 2, 3])
+
+    def test_generate_batch_count_zero(self):
+        self.assertEqual(generate_batch(seed=1, count=0), [])
+        with self.assertRaises(ValueError):
+            generate_batch(seed=1, count=-1)
+
+    def test_benchmark_count_zero(self):
+        stats = benchmark(seed=1, count=0)
+        self.assertEqual(stats["count"], 0)
+        self.assertEqual(stats["mean_bends"], 0.0)
+
+    def test_version_matches_pyproject(self):
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            self.skipTest("tomllib requires Python 3.11+")
+
+        import puzzle_verifier
+
+        root = Path(__file__).resolve().parent.parent
+        with open(root / "pyproject.toml", "rb") as handle:
+            declared = tomllib.load(handle)["project"]["version"]
+        self.assertEqual(puzzle_verifier.__version__, declared)
+
+
+class TestRenderCLI(unittest.TestCase):
+    def run_cli(self, argv):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            status = main(argv)
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_render_example_with_solution(self):
+        root = Path(__file__).resolve().parent.parent
+        status, stdout, stderr = self.run_cli(
+            ["render", "--solution", str(root / "examples" / "level-001.json")]
+        )
+        self.assertEqual(status, 0)
+        self.assertEqual(stderr, "")
+        self.assertIn("T", stdout)
+        self.assertIn("*", stdout)
+
+    def test_render_unsolvable_with_solution_errors(self):
+        level = make_level(target=(4, 4))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "level.json"
+            path.write_text(json.dumps(level.to_dict()), encoding="utf-8")
+            status, stdout, stderr = self.run_cli(
+                ["render", "--solution", str(path)]
+            )
+        self.assertEqual(status, 2)
+        self.assertTrue(stderr.strip())
+
+    def test_help_exits_zero(self):
+        status, stdout, _ = self.run_cli(["--help"])
+        self.assertEqual(status, 0)
+        self.assertIn("generate", stdout)
+        self.assertIn("render", stdout)
