@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "puzzle-verifier"
+version = "0.2.0"
+description = "Seeded generator and exhaustive uniqueness solver for laser-mirror puzzles"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "Felix Fortuna", email = "founder@felixjohn.top" }]
+keywords = ["puzzle", "solver", "verification", "procedural-generation"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Topic :: Games/Entertainment :: Puzzle Games",
+]
+
+[project.urls]
+Homepage = "https://felixjohn.top"
+Repository = "https://github.com/felixjohn-labs/puzzle-verifier"
+Demo = "https://felixjohn.top/demo.html"
+
+[project.scripts]
+puzzle-verifier = "puzzle_verifier.__main__:main"
+
+[tool.setuptools]
+packages = ["puzzle_verifier"]
