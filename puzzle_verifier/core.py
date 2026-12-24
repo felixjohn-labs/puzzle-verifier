@@ -15,6 +15,7 @@ __all__ = [
     "generate_level",
     "generate_batch",
     "benchmark",
+    "render_level",
 ]
 
 Cell = tuple[int, int]
@@ -323,3 +324,51 @@ def benchmark(seed: int = 1, count: int = 50, **kw) -> dict:
         "elapsed_seconds": elapsed,
         "levels_per_second": count / elapsed if elapsed else 0.0,
     }
+
+
+_ARROWS = {"N": "^", "E": ">", "S": "v", "W": "<"}
+
+
+def render_level(
+    level: Level, orientations: Orientations | None = None
+) -> str:
+    """Render a level as ASCII art.
+
+    The emitter is drawn as an arrow in its firing direction, the target
+    as ``T``, walls as ``#`` and mirrors as their orientation (``/`` or
+    ``\\``), or ``?`` when no orientations are given. When orientations
+    are given, cells the beam passes through are marked ``*``.
+    """
+    if orientations is not None:
+        if len(orientations) != len(level.mirrors):
+            raise ValueError("Expected one orientation per mirror")
+        if any(o not in ("/", "\\") for o in orientations):
+            raise ValueError("Mirror orientations must be '/' or '\\'")
+
+    beam: set[Cell] = set()
+    if orientations is not None:
+        beam = set(trace_beam(level, orientations)["path"])
+
+    mirror_index = {cell: i for i, cell in enumerate(level.mirrors)}
+    rows = []
+    for y in range(level.height):
+        row = []
+        for x in range(level.width):
+            cell = (x, y)
+            if cell == level.emitter:
+                row.append(_ARROWS[level.direction])
+            elif cell == level.target:
+                row.append("T")
+            elif cell in level.walls:
+                row.append("#")
+            elif cell in mirror_index:
+                if orientations is None:
+                    row.append("?")
+                else:
+                    row.append(orientations[mirror_index[cell]])
+            elif cell in beam:
+                row.append("*")
+            else:
+                row.append(".")
+        rows.append(" ".join(row))
+    return "\n".join(rows)

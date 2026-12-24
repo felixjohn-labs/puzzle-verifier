@@ -2,7 +2,13 @@ import argparse
 import json
 import sys
 
-from puzzle_verifier.core import Level, benchmark, generate_batch, solve
+from puzzle_verifier.core import (
+    Level,
+    benchmark,
+    generate_batch,
+    render_level,
+    solve,
+)
 
 
 def _add_generation_arguments(parser, default_count):
@@ -37,10 +43,20 @@ def _build_parser():
     )
     _add_generation_arguments(benchmark_parser, default_count=50)
 
+    render_parser = subparsers.add_parser(
+        "render", help="Render a puzzle from a JSON file as ASCII art."
+    )
+    render_parser.add_argument("file", help="Path to a level JSON file.")
+    render_parser.add_argument(
+        "--solution",
+        action="store_true",
+        help="Overlay the first solution's orientations and beam path.",
+    )
+
     return parser
 
 
-def _verify_file(filename):
+def _load_level(filename):
     with open(filename, "r", encoding="utf-8") as file:
         data = json.load(file)
 
@@ -51,7 +67,11 @@ def _verify_file(filename):
     if not isinstance(level_data, dict):
         raise ValueError("Expected 'level' to be a JSON object.")
 
-    level = Level.from_dict(level_data)
+    return Level.from_dict(level_data)
+
+
+def _verify_file(filename):
+    level = _load_level(filename)
     result = solve(level)
 
     return {
@@ -72,6 +92,16 @@ def main(argv=None) -> int:
         return exc.code
 
     try:
+        if args.command == "render":
+            level = _load_level(args.file)
+            orientations = None
+            if args.solution:
+                first = solve(level, limit=1)["first_solution"]
+                if first is None:
+                    raise ValueError("Level has no solution to overlay.")
+                orientations = tuple(first)
+            print(render_level(level, orientations))
+            return 0
         if args.command == "verify":
             result = _verify_file(args.file)
         else:
